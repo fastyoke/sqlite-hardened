@@ -1,8 +1,6 @@
 //! Correct-by-default sqlx SQLite pool bootstrap.
 
-use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
 use sqlx::{Sqlite, Transaction};
 use std::str::FromStr;
@@ -47,13 +45,34 @@ impl HardenedSqlite {
         }
     }
 
-    pub fn journal_mode(mut self, m: SqliteJournalMode) -> Self { self.journal_mode = m; self }
-    pub fn foreign_keys(mut self, on: bool) -> Self { self.foreign_keys = on; self }
-    pub fn busy_timeout(mut self, d: Duration) -> Self { self.busy_timeout = d; self }
-    pub fn synchronous(mut self, s: SqliteSynchronous) -> Self { self.synchronous = s; self }
-    pub fn create_if_missing(mut self, on: bool) -> Self { self.create_if_missing = on; self }
-    pub fn max_connections(mut self, n: u32) -> Self { self.max_connections = n; self }
-    pub fn min_connections(mut self, n: u32) -> Self { self.min_connections = Some(n); self }
+    pub fn journal_mode(mut self, m: SqliteJournalMode) -> Self {
+        self.journal_mode = m;
+        self
+    }
+    pub fn foreign_keys(mut self, on: bool) -> Self {
+        self.foreign_keys = on;
+        self
+    }
+    pub fn busy_timeout(mut self, d: Duration) -> Self {
+        self.busy_timeout = d;
+        self
+    }
+    pub fn synchronous(mut self, s: SqliteSynchronous) -> Self {
+        self.synchronous = s;
+        self
+    }
+    pub fn create_if_missing(mut self, on: bool) -> Self {
+        self.create_if_missing = on;
+        self
+    }
+    pub fn max_connections(mut self, n: u32) -> Self {
+        self.max_connections = n;
+        self
+    }
+    pub fn min_connections(mut self, n: u32) -> Self {
+        self.min_connections = Some(n);
+        self
+    }
     /// Force a specific shared-cache in-memory name (else auto-salted).
     pub fn memory_name(mut self, name: impl Into<String>) -> Self {
         self.memory_name = Some(name.into());
@@ -71,10 +90,7 @@ impl HardenedSqlite {
             // ":memory:" URL, which sqlx would turn into SQLITE_OPEN_MEMORY and
             // collapse every pool onto one anonymous shared cache. WAL is
             // meaningless for memory DBs, so it's skipped here.
-            let name = self
-                .memory_name
-                .clone()
-                .unwrap_or_else(salted_memory_name);
+            let name = self.memory_name.clone().unwrap_or_else(salted_memory_name);
             SqliteConnectOptions::new()
                 .filename(format!("file:{name}?mode=memory&cache=shared"))
                 .create_if_missing(true)
@@ -108,8 +124,14 @@ impl HardenedSqlite {
             };
             v.push(format!("PRAGMA journal_mode = {jm};"));
         }
-        v.push(format!("PRAGMA foreign_keys = {};", if self.foreign_keys { "ON" } else { "OFF" }));
-        v.push(format!("PRAGMA busy_timeout = {};", self.busy_timeout.as_millis()));
+        v.push(format!(
+            "PRAGMA foreign_keys = {};",
+            if self.foreign_keys { "ON" } else { "OFF" }
+        ));
+        v.push(format!(
+            "PRAGMA busy_timeout = {};",
+            self.busy_timeout.as_millis()
+        ));
         let sync = match self.synchronous {
             SqliteSynchronous::Off => "OFF",
             SqliteSynchronous::Normal => "NORMAL",
@@ -126,7 +148,10 @@ impl HardenedSqlite {
         let mut pool_opts = SqlitePoolOptions::new().max_connections(self.max_connections);
         // Pin one connection for in-memory DBs so the shared cache can't be
         // destroyed when the pool drops to zero live connections.
-        let min = self.min_connections.or(if self.is_memory() { Some(1) } else { None });
+        let min = self
+            .min_connections
+            .map(|m| if self.is_memory() { m.max(1) } else { m })
+            .or(if self.is_memory() { Some(1) } else { None });
         if let Some(m) = min {
             pool_opts = pool_opts.min_connections(m);
         }
@@ -176,7 +201,10 @@ mod tests {
     use super::*;
 
     async fn scalar(pool: &SqlitePool, sql: &str) -> i64 {
-        sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.unwrap()
+        sqlx::query_scalar::<_, i64>(sql)
+            .fetch_one(pool)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -188,7 +216,9 @@ mod tests {
             .await
             .unwrap();
         let jm: String = sqlx::query_scalar("PRAGMA journal_mode")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(jm.to_lowercase(), "wal");
         assert_eq!(scalar(&pool, "PRAGMA foreign_keys").await, 1);
         assert_eq!(scalar(&pool, "PRAGMA busy_timeout").await, 5000);
@@ -213,8 +243,13 @@ mod tests {
     async fn in_memory_survives_drop_to_zero() {
         let pool = HardenedSqlite::new(":memory:").connect().await.unwrap();
         sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY)")
-            .execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO t (id) VALUES (1)").execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO t (id) VALUES (1)")
+            .execute(&pool)
+            .await
+            .unwrap();
         // Give any idle connection time to cycle; the pinned min-connection
         // keeps the shared-cache memdb alive so the table persists.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -226,11 +261,16 @@ mod tests {
     async fn two_memory_pools_are_isolated() {
         let a = HardenedSqlite::new(":memory:").connect().await.unwrap();
         let b = HardenedSqlite::new(":memory:").connect().await.unwrap();
-        sqlx::query("CREATE TABLE only_in_a (x INTEGER)").execute(&a).await.unwrap();
+        sqlx::query("CREATE TABLE only_in_a (x INTEGER)")
+            .execute(&a)
+            .await
+            .unwrap();
         let seen: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='only_in_a'",
         )
-        .fetch_one(&b).await.unwrap();
+        .fetch_one(&b)
+        .await
+        .unwrap();
         assert_eq!(seen, 0);
     }
 
@@ -239,24 +279,43 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("t.db");
         let pool = HardenedSqlite::new(format!("sqlite://{}", db.display()))
-            .connect().await.unwrap();
-        sqlx::query("CREATE TABLE c (n INTEGER)").execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO c (n) VALUES (0)").execute(&pool).await.unwrap();
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE c (n INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO c (n) VALUES (0)")
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Two concurrent read-then-write transactions. With begin_immediate and
         // the 5s busy_timeout, the second waits for the first instead of hitting
         // a busy-snapshot error. Both increments must land → n == 2.
         let inc = |p: SqlitePool| async move {
             let mut tx = p.begin_immediate().await.unwrap();
-            let cur: i64 = sqlx::query_scalar("SELECT n FROM c").fetch_one(&mut *tx).await.unwrap();
-            sqlx::query("UPDATE c SET n = ?").bind(cur + 1).execute(&mut *tx).await.unwrap();
+            let cur: i64 = sqlx::query_scalar("SELECT n FROM c")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE c SET n = ?")
+                .bind(cur + 1)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             tx.commit().await.unwrap();
         };
         let (a, b) = (pool.clone(), pool.clone());
         let (ra, rb) = tokio::join!(tokio::spawn(inc(a)), tokio::spawn(inc(b)));
-        ra.unwrap(); rb.unwrap();
+        ra.unwrap();
+        rb.unwrap();
 
-        let n: i64 = sqlx::query_scalar("SELECT n FROM c").fetch_one(&pool).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT n FROM c")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(n, 2, "both writers committed without a lost update");
     }
 
@@ -273,5 +332,17 @@ mod tests {
     fn pragma_statements_omit_wal_for_memory() {
         let stmts = HardenedSqlite::new(":memory:").pragma_statements();
         assert!(!stmts.iter().any(|s| s.contains("journal_mode")));
+    }
+
+    #[tokio::test]
+    async fn hardened_settings_enforced_with_url_params_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("t.db");
+        // `mode=rwc` is a pass-through param honored by from_str; the hardened
+        // foreign_keys setting is still enforced (ON) alongside it.
+        let url = format!("sqlite://{}?mode=rwc", db.display());
+        let pool = HardenedSqlite::new(url).connect().await.unwrap();
+        assert_eq!(scalar(&pool, "PRAGMA foreign_keys").await, 1);
+        assert_eq!(scalar(&pool, "PRAGMA busy_timeout").await, 5000);
     }
 }
