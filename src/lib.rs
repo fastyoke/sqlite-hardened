@@ -154,4 +154,29 @@ mod tests {
         assert_eq!(scalar(&pool, "PRAGMA foreign_keys").await, 0);
         assert_eq!(scalar(&pool, "PRAGMA busy_timeout").await, 2000);
     }
+
+    #[tokio::test]
+    async fn in_memory_survives_drop_to_zero() {
+        let pool = HardenedSqlite::new(":memory:").connect().await.unwrap();
+        sqlx::query("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO t (id) VALUES (1)").execute(&pool).await.unwrap();
+        // Give any idle connection time to cycle; the pinned min-connection
+        // keeps the shared-cache memdb alive so the table persists.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let n = scalar(&pool, "SELECT COUNT(*) FROM t").await;
+        assert_eq!(n, 1);
+    }
+
+    #[tokio::test]
+    async fn two_memory_pools_are_isolated() {
+        let a = HardenedSqlite::new(":memory:").connect().await.unwrap();
+        let b = HardenedSqlite::new(":memory:").connect().await.unwrap();
+        sqlx::query("CREATE TABLE only_in_a (x INTEGER)").execute(&a).await.unwrap();
+        let seen: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='only_in_a'",
+        )
+        .fetch_one(&b).await.unwrap();
+        assert_eq!(seen, 0);
+    }
 }
