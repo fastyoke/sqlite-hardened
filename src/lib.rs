@@ -92,6 +92,34 @@ impl HardenedSqlite {
         Ok(opts)
     }
 
+    /// The PRAGMA statements this builder would apply, in order — for callers
+    /// on rusqlite or another driver who want the same hardening without the
+    /// sqlx pool. WAL is omitted for in-memory configurations.
+    pub fn pragma_statements(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if !self.is_memory() {
+            let jm = match self.journal_mode {
+                SqliteJournalMode::Wal => "WAL",
+                SqliteJournalMode::Delete => "DELETE",
+                SqliteJournalMode::Truncate => "TRUNCATE",
+                SqliteJournalMode::Persist => "PERSIST",
+                SqliteJournalMode::Memory => "MEMORY",
+                SqliteJournalMode::Off => "OFF",
+            };
+            v.push(format!("PRAGMA journal_mode = {jm};"));
+        }
+        v.push(format!("PRAGMA foreign_keys = {};", if self.foreign_keys { "ON" } else { "OFF" }));
+        v.push(format!("PRAGMA busy_timeout = {};", self.busy_timeout.as_millis()));
+        let sync = match self.synchronous {
+            SqliteSynchronous::Off => "OFF",
+            SqliteSynchronous::Normal => "NORMAL",
+            SqliteSynchronous::Full => "FULL",
+            SqliteSynchronous::Extra => "EXTRA",
+        };
+        v.push(format!("PRAGMA synchronous = {sync};"));
+        v
+    }
+
     /// Build and connect the pool.
     pub async fn connect(self) -> Result<SqlitePool> {
         let opts = self.connect_options()?;
@@ -230,5 +258,20 @@ mod tests {
 
         let n: i64 = sqlx::query_scalar("SELECT n FROM c").fetch_one(&pool).await.unwrap();
         assert_eq!(n, 2, "both writers committed without a lost update");
+    }
+
+    #[test]
+    fn pragma_statements_reflect_settings() {
+        let stmts = HardenedSqlite::new("sqlite://x.db").pragma_statements();
+        assert!(stmts.iter().any(|s| s == "PRAGMA journal_mode = WAL;"));
+        assert!(stmts.iter().any(|s| s == "PRAGMA foreign_keys = ON;"));
+        assert!(stmts.iter().any(|s| s == "PRAGMA busy_timeout = 5000;"));
+        assert!(stmts.iter().any(|s| s == "PRAGMA synchronous = NORMAL;"));
+    }
+
+    #[test]
+    fn pragma_statements_omit_wal_for_memory() {
+        let stmts = HardenedSqlite::new(":memory:").pragma_statements();
+        assert!(!stmts.iter().any(|s| s.contains("journal_mode")));
     }
 }
