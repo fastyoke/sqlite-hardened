@@ -1,6 +1,17 @@
 [package]
 name = "sqlite-hardened"
 version = "0.1.0"
-edition = "2024"
+edition = "2021"
+description = "Opinionated, correct-by-default sqlx SQLite pool (WAL, foreign_keys, busy_timeout, synchronous=NORMAL) with a BEGIN IMMEDIATE helper and safe in-memory pools."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fastyoke/sqlite-hardened"
+keywords = ["sqlite", "sqlx", "pool", "wal", "database"]
+categories = ["database"]
 
 [dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+thiserror = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
