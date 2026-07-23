@@ -4,6 +4,7 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
 };
 use sqlx::SqlitePool;
+use sqlx::{Sqlite, Transaction};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -117,6 +118,31 @@ fn salted_memory_name() -> String {
     format!("sqlite-hardened-{}-{n}", std::process::id())
 }
 
+/// Begin a WRITE transaction with `BEGIN IMMEDIATE`.
+///
+/// sqlx's `pool.begin()` issues a deferred BEGIN: a transaction that reads
+/// before it writes pins its read snapshot on the first statement, and if
+/// another connection commits in between, the later write cannot upgrade —
+/// SQLite returns a busy-snapshot error even *with* a busy_timeout, because the
+/// conflict is logical, not a lock wait. `BEGIN IMMEDIATE` takes the write lock
+/// up front, so a read-then-write transaction is safe under WAL's single-writer
+/// rule.
+pub async fn begin_immediate(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>> {
+    Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
+}
+
+/// `pool.begin_immediate()` sugar.
+#[allow(async_fn_in_trait)]
+pub trait SqlitePoolExt {
+    async fn begin_immediate(&self) -> Result<Transaction<'static, Sqlite>>;
+}
+
+impl SqlitePoolExt for SqlitePool {
+    async fn begin_immediate(&self) -> Result<Transaction<'static, Sqlite>> {
+        begin_immediate(self).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +204,31 @@ mod tests {
         )
         .fetch_one(&b).await.unwrap();
         assert_eq!(seen, 0);
+    }
+
+    #[tokio::test]
+    async fn begin_immediate_serializes_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("t.db");
+        let pool = HardenedSqlite::new(format!("sqlite://{}", db.display()))
+            .connect().await.unwrap();
+        sqlx::query("CREATE TABLE c (n INTEGER)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO c (n) VALUES (0)").execute(&pool).await.unwrap();
+
+        // Two concurrent read-then-write transactions. With begin_immediate and
+        // the 5s busy_timeout, the second waits for the first instead of hitting
+        // a busy-snapshot error. Both increments must land → n == 2.
+        let inc = |p: SqlitePool| async move {
+            let mut tx = p.begin_immediate().await.unwrap();
+            let cur: i64 = sqlx::query_scalar("SELECT n FROM c").fetch_one(&mut *tx).await.unwrap();
+            sqlx::query("UPDATE c SET n = ?").bind(cur + 1).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        let (a, b) = (pool.clone(), pool.clone());
+        let (ra, rb) = tokio::join!(tokio::spawn(inc(a)), tokio::spawn(inc(b)));
+        ra.unwrap(); rb.unwrap();
+
+        let n: i64 = sqlx::query_scalar("SELECT n FROM c").fetch_one(&pool).await.unwrap();
+        assert_eq!(n, 2, "both writers committed without a lost update");
     }
 }
