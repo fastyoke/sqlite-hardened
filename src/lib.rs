@@ -1,4 +1,68 @@
-//! Correct-by-default sqlx SQLite pool bootstrap.
+//! Correct-by-default [`sqlx`] SQLite pool, with the footgun fixes built in.
+//!
+//! [`HardenedSqlite`] builds a [`SqlitePool`] with sane defaults — WAL, foreign
+//! keys ON, a 5-second busy-timeout, `synchronous = NORMAL`, and
+//! `create_if_missing` — plus two helpers: [`begin_immediate`] for safe
+//! read-then-write transactions, and correct, uniquely-named in-memory pools
+//! for tests. Every default is overridable via the builder.
+//!
+//! # Quick start
+//!
+//! ```no_run
+//! use sqlite_hardened::{HardenedSqlite, SqlitePoolExt};
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! // WAL + foreign_keys + busy_timeout + synchronous=NORMAL, all applied.
+//! let pool = HardenedSqlite::new("sqlite://app.db").connect().await?;
+//!
+//! // BEGIN IMMEDIATE — a read-then-write transaction that can't hit a
+//! // busy-snapshot error under WAL's single-writer rule.
+//! let mut tx = pool.begin_immediate().await?;
+//! sqlx::query("UPDATE counters SET n = n + 1")
+//!     .execute(&mut *tx)
+//!     .await?;
+//! tx.commit().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Overriding a default
+//!
+//! ```no_run
+//! use sqlite_hardened::HardenedSqlite;
+//! use std::time::Duration;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let pool = HardenedSqlite::new("sqlite://app.db")
+//!     .foreign_keys(false)
+//!     .busy_timeout(Duration::from_secs(2))
+//!     .max_connections(16)
+//!     .connect()
+//!     .await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # In-memory pools for tests
+//!
+//! `":memory:"` yields a uniquely-named `cache=shared` database with one pinned
+//! connection, so parallel test pools don't collide and the schema isn't
+//! destroyed when the pool idles to zero connections.
+//!
+//! ```no_run
+//! use sqlite_hardened::HardenedSqlite;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let pool = HardenedSqlite::new(":memory:").connect().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # URL params vs. the builder
+//!
+//! The connection URL is parsed first, so pass-through params (`filename`,
+//! `mode`, `vfs`, `cache`, …) are honored. The hardened settings are then
+//! always enforced from the builder — a URL query param cannot weaken them.
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
@@ -111,6 +175,17 @@ impl HardenedSqlite {
     /// The PRAGMA statements this builder would apply, in order — for callers
     /// on rusqlite or another driver who want the same hardening without the
     /// sqlx pool. WAL is omitted for in-memory configurations.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use sqlite_hardened::HardenedSqlite;
+    ///
+    /// let stmts = HardenedSqlite::new("sqlite://app.db").pragma_statements();
+    /// assert_eq!(stmts[0], "PRAGMA journal_mode = WAL;");
+    /// assert!(stmts.iter().any(|s| s == "PRAGMA foreign_keys = ON;"));
+    /// assert!(stmts.iter().any(|s| s == "PRAGMA busy_timeout = 5000;"));
+    /// ```
     pub fn pragma_statements(&self) -> Vec<String> {
         let mut v = Vec::new();
         if !self.is_memory() {
@@ -180,6 +255,28 @@ fn salted_memory_name() -> String {
 /// conflict is logical, not a lock wait. `BEGIN IMMEDIATE` takes the write lock
 /// up front, so a read-then-write transaction is safe under WAL's single-writer
 /// rule.
+///
+/// Also available as [`SqlitePoolExt::begin_immediate`] (`pool.begin_immediate()`).
+///
+/// # Examples
+///
+/// ```no_run
+/// use sqlite_hardened::{begin_immediate, HardenedSqlite};
+///
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// let pool = HardenedSqlite::new("sqlite://app.db").connect().await?;
+/// let mut tx = begin_immediate(&pool).await?;
+/// let n: i64 = sqlx::query_scalar("SELECT n FROM counters WHERE id = 1")
+///     .fetch_one(&mut *tx)
+///     .await?;
+/// sqlx::query("UPDATE counters SET n = ? WHERE id = 1")
+///     .bind(n + 1)
+///     .execute(&mut *tx)
+///     .await?;
+/// tx.commit().await?;
+/// # Ok(())
+/// # }
+/// ```
 pub async fn begin_immediate(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>> {
     Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
 }
