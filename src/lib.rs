@@ -1,14 +1,157 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Correct-by-default sqlx SQLite pool bootstrap.
+
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::SqlitePool;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Builder for a hardened `SqlitePool`.
+pub struct HardenedSqlite {
+    url: String,
+    journal_mode: SqliteJournalMode,
+    foreign_keys: bool,
+    busy_timeout: Duration,
+    synchronous: SqliteSynchronous,
+    create_if_missing: bool,
+    max_connections: u32,
+    min_connections: Option<u32>,
+    memory_name: Option<String>,
+}
+
+impl HardenedSqlite {
+    /// New builder with the hardened defaults:
+    /// WAL, foreign_keys ON, busy_timeout 5s, synchronous NORMAL,
+    /// create_if_missing, max_connections 8.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            journal_mode: SqliteJournalMode::Wal,
+            foreign_keys: true,
+            busy_timeout: Duration::from_secs(5),
+            synchronous: SqliteSynchronous::Normal,
+            create_if_missing: true,
+            max_connections: 8,
+            min_connections: None,
+            memory_name: None,
+        }
+    }
+
+    pub fn journal_mode(mut self, m: SqliteJournalMode) -> Self { self.journal_mode = m; self }
+    pub fn foreign_keys(mut self, on: bool) -> Self { self.foreign_keys = on; self }
+    pub fn busy_timeout(mut self, d: Duration) -> Self { self.busy_timeout = d; self }
+    pub fn synchronous(mut self, s: SqliteSynchronous) -> Self { self.synchronous = s; self }
+    pub fn create_if_missing(mut self, on: bool) -> Self { self.create_if_missing = on; self }
+    pub fn max_connections(mut self, n: u32) -> Self { self.max_connections = n; self }
+    pub fn min_connections(mut self, n: u32) -> Self { self.min_connections = Some(n); self }
+    /// Force a specific shared-cache in-memory name (else auto-salted).
+    pub fn memory_name(mut self, name: impl Into<String>) -> Self {
+        self.memory_name = Some(name.into());
+        self
+    }
+
+    fn is_memory(&self) -> bool {
+        is_memory_url(&self.url)
+    }
+
+    /// Build the `SqliteConnectOptions` without connecting.
+    pub fn connect_options(&self) -> Result<SqliteConnectOptions> {
+        let opts = if self.is_memory() {
+            // Explicit unique file:...?mode=memory&cache=shared — NOT a bare
+            // ":memory:" URL, which sqlx would turn into SQLITE_OPEN_MEMORY and
+            // collapse every pool onto one anonymous shared cache. WAL is
+            // meaningless for memory DBs, so it's skipped here.
+            let name = self
+                .memory_name
+                .clone()
+                .unwrap_or_else(salted_memory_name);
+            SqliteConnectOptions::new()
+                .filename(format!("file:{name}?mode=memory&cache=shared"))
+                .create_if_missing(true)
+                .foreign_keys(self.foreign_keys)
+                .busy_timeout(self.busy_timeout)
+                .synchronous(self.synchronous)
+        } else {
+            SqliteConnectOptions::from_str(&self.url)?
+                .create_if_missing(self.create_if_missing)
+                .journal_mode(self.journal_mode)
+                .foreign_keys(self.foreign_keys)
+                .busy_timeout(self.busy_timeout)
+                .synchronous(self.synchronous)
+        };
+        Ok(opts)
+    }
+
+    /// Build and connect the pool.
+    pub async fn connect(self) -> Result<SqlitePool> {
+        let opts = self.connect_options()?;
+        let mut pool_opts = SqlitePoolOptions::new().max_connections(self.max_connections);
+        // Pin one connection for in-memory DBs so the shared cache can't be
+        // destroyed when the pool drops to zero live connections.
+        let min = self.min_connections.or(if self.is_memory() { Some(1) } else { None });
+        if let Some(m) = min {
+            pool_opts = pool_opts.min_connections(m);
+        }
+        Ok(pool_opts.connect_with(opts).await?)
+    }
+}
+
+/// True for the recognized in-memory URL spellings.
+pub fn is_memory_url(url: &str) -> bool {
+    matches!(url, ":memory:" | "sqlite::memory:" | "sqlite://:memory:")
+}
+
+static MEM_SERIAL: AtomicU64 = AtomicU64::new(0);
+
+fn salted_memory_name() -> String {
+    let n = MEM_SERIAL.fetch_add(1, Ordering::Relaxed);
+    format!("sqlite-hardened-{}-{n}", std::process::id())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+    async fn scalar(pool: &SqlitePool, sql: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>(sql).fetch_one(pool).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn file_pool_applies_hardened_pragmas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("t.db");
+        let pool = HardenedSqlite::new(format!("sqlite://{}", db.display()))
+            .connect()
+            .await
+            .unwrap();
+        let jm: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(jm.to_lowercase(), "wal");
+        assert_eq!(scalar(&pool, "PRAGMA foreign_keys").await, 1);
+        assert_eq!(scalar(&pool, "PRAGMA busy_timeout").await, 5000);
+        assert_eq!(scalar(&pool, "PRAGMA synchronous").await, 1); // NORMAL
+    }
+
+    #[tokio::test]
+    async fn overrides_are_honored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("t.db");
+        let pool = HardenedSqlite::new(format!("sqlite://{}", db.display()))
+            .foreign_keys(false)
+            .busy_timeout(Duration::from_secs(2))
+            .connect()
+            .await
+            .unwrap();
+        assert_eq!(scalar(&pool, "PRAGMA foreign_keys").await, 0);
+        assert_eq!(scalar(&pool, "PRAGMA busy_timeout").await, 2000);
     }
 }
