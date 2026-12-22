@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-hardened"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Opinionated, correct-by-default sqlx SQLite pool (WAL, foreign_keys, busy_timeout, synchronous=NORMAL) with a BEGIN IMMEDIATE helper and safe in-memory pools."
 readme = "README.md"
